@@ -40,7 +40,7 @@ export function NewThreadEnvironmentSetting({
   }
 
   return (
-    <SettingsSection id={id} title={title}>
+    <SettingsSection id={id} title={title} hideTitle>
       <SettingsRow
         title={title}
         devicePreference
