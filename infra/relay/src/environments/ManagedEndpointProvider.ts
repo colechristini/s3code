@@ -594,9 +594,11 @@ export function isDnsRecordQuotaExceeded(cause: unknown): boolean {
   );
 }
 
+// Cloudflare documents the account tunnel limit but not the error it returns, so match its words.
 export function isTunnelLimitReached(cause: unknown): boolean {
-  return cloudflareErrorDetails(cause).some(({ message }) =>
-    /maximum number of tunnels|tunnel (?:quota|limit)/iu.test(message),
+  return cloudflareErrorDetails(cause).some(
+    ({ message }) =>
+      /tunnel/iu.test(message) && /limit|quota|maximum|exceed|too many/iu.test(message),
   );
 }
 
@@ -1115,9 +1117,11 @@ const make = Effect.gen(function* () {
     return Option.getOrElse(removed, () => false);
   });
 
-  const release: ManagedEndpointProvider["Service"]["release"] = Effect.fn(
-    "relay.managed_endpoint_provider.release",
-  )(function* (input) {
+  // `outcome` tells an eviction whether the zone actually got a DNS record back.
+  const releaseTunnel = Effect.fn("relay.managed_endpoint_provider.release")(function* (
+    input: Parameters<ManagedEndpointProvider["Service"]["release"]>[0],
+    outcome?: { dnsRecordFreed: boolean },
+  ) {
     yield* Effect.annotateCurrentSpan({
       "relay.user_id": input.userId,
       "relay.environment_id": input.environmentId,
@@ -1274,6 +1278,11 @@ const make = Effect.gen(function* () {
           const dnsRecordId = allocation.dnsRecordId;
           if (dnsRecordId !== null) {
             yield* ignoreNotFound(dns.deleteRecord(dnsRecordId)).pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  if (outcome !== undefined) outcome.dnsRecordFreed = true;
+                }),
+              ),
               Effect.catch((error) =>
                 Effect.logWarning("Failed to delete a released managed endpoint's DNS record", {
                   userId: input.userId,
@@ -1308,6 +1317,7 @@ const make = Effect.gen(function* () {
     // Keep the allocation recorded so offline environments stay authorized and report offline, not unauthorized.
     return Option.getOrElse(released, () => false);
   });
+  const release: ManagedEndpointProvider["Service"]["release"] = (input) => releaseTunnel(input);
 
   const provisionOnce = Effect.fnUntraced(function* (
     input: Parameters<ManagedEndpointProvider["Service"]["provision"]>[0],
@@ -1718,23 +1728,31 @@ const make = Effect.gen(function* () {
           continue;
         }
         considered += 1;
-        const released = yield* release({
-          userId: owner.userId,
-          environmentId: owner.environmentId,
-          expectedTunnelId: tunnel.id,
-          expectedInactiveBefore: cutoffIso,
-          expectedStatus: "down",
-          // Marking the claim makes a concurrent eviction of the same endpoint give up.
-          markReleased: true,
-        }).pipe(
-          Effect.catch((error) =>
-            Effect.logWarning("Failed to evict an idle managed endpoint", {
-              tunnelId: tunnel.id,
-              error: error.message,
-            }).pipe(Effect.as(false)),
+        const outcome = { dnsRecordFreed: false };
+        const released = yield* releaseTunnel(
+          {
+            userId: owner.userId,
+            environmentId: owner.environmentId,
+            expectedTunnelId: tunnel.id,
+            expectedInactiveBefore: cutoffIso,
+            expectedStatus: "down",
+            // Marking the claim makes a concurrent eviction of the same endpoint give up.
+            markReleased: true,
+          },
+          outcome,
+        ).pipe(
+          // A rate limit stays an error: every further candidate would claim its row, then hit the pause.
+          Effect.catchIf(
+            (error) => !isCloudflareRateLimited(error),
+            (error) =>
+              Effect.logWarning("Failed to evict an idle managed endpoint", {
+                tunnelId: tunnel.id,
+                error: error.message,
+              }).pipe(Effect.as(false)),
           ),
         );
-        if (released) {
+        // A tunnel freed without its record leaves a DNS quota failure in place: try the next one.
+        if (released && (!input.needsDnsRecord || outcome.dnsRecordFreed)) {
           yield* Effect.annotateCurrentSpan({
             "relay.managed_endpoint.evicted_tunnel_id": tunnel.id,
             "relay.managed_endpoint.evicted_down_minutes": Math.floor(
@@ -1788,9 +1806,19 @@ const make = Effect.gen(function* () {
           needsDnsRecord: failure.stage === "ensure-dns-record",
         }).pipe(
           Effect.catch((error) =>
-            Effect.logWarning("Failed to look for an idle managed endpoint to evict", {
-              error: error.message,
-            }).pipe(Effect.as(false)),
+            // Keep a rate limit as the cause so the caller gets Retry-After instead of retrying now.
+            isCloudflareRateLimited(error)
+              ? Effect.fail(
+                  new ManagedEndpointProvisioningFailed({
+                    stage: failure.stage,
+                    userId: failure.userId,
+                    environmentId: failure.environmentId,
+                    cause: error,
+                  }),
+                )
+              : Effect.logWarning("Failed to look for an idle managed endpoint to evict", {
+                  error: error.message,
+                }).pipe(Effect.as(false)),
           ),
         ));
       yield* Effect.annotateCurrentSpan({ "relay.managed_endpoint.capacity_evictions": evictions });

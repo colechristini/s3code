@@ -1194,6 +1194,10 @@ function makeCloudflare(input: {
   readonly tunnelLimit?: number;
   /** Holds eviction scans until this many have started, so they all see the same tunnels. */
   readonly evictionScans?: number;
+  /** Tunnel deletes fail as if the account were paused after a 429. */
+  readonly rateLimitDeletes?: boolean;
+  /** Record deletes that time out, by record id. */
+  readonly failRecordDeletes?: ReadonlySet<string>;
 }) {
   const scansStarted = Deferred.makeUnsafe<void>();
   let scans = 0;
@@ -1202,6 +1206,7 @@ function makeCloudflare(input: {
   const deletedTunnels: string[] = [];
   // Lookups of a tunnel that is already gone: an eviction that chose a victim someone else freed.
   const missedLookups: string[] = [];
+  let quotaRefusals = 0;
   let created = 0;
   const cloudflareError = (code: number, message: string) => ({
     _tag: "UnknownCloudflareError",
@@ -1258,6 +1263,15 @@ function makeCloudflare(input: {
     getToken: (tunnelId) => Effect.succeed(`token-${tunnelId}`),
     delete: (tunnelId) =>
       Effect.suspend(() => {
+        if (input.rateLimitDeletes === true) {
+          return Effect.fail(
+            new ManagedEndpointProvider.ManagedEndpointTunnelClientError({
+              operation: "delete",
+              tunnelId,
+              cause: new ManagedEndpointProvider.CloudflareApiPaused({ retryAfterMillis: 30_000 }),
+            }),
+          );
+        }
         if (tunnels.get(tunnelId)?.status === "healthy") {
           return Effect.fail(
             new ManagedEndpointProvider.ManagedEndpointTunnelClientError({
@@ -1282,6 +1296,7 @@ function makeCloudflare(input: {
       Effect.yieldNow.pipe(
         Effect.flatMap(() => {
           if (records.size >= input.dnsQuota) {
+            quotaRefusals += 1;
             return Effect.fail(
               new ManagedEndpointProvider.ManagedEndpointDnsClientError({
                 operation: "create-record",
@@ -1306,14 +1321,32 @@ function makeCloudflare(input: {
               cause: { _tag: "NotFound" },
             }),
           ),
-    deleteRecord: (dnsRecordId) => Effect.sync(() => void records.delete(dnsRecordId)),
+    deleteRecord: (dnsRecordId) =>
+      input.failRecordDeletes?.has(dnsRecordId) === true
+        ? Effect.fail(
+            new ManagedEndpointProvider.ManagedEndpointDnsClientError({
+              operation: "delete-record",
+              dnsRecordId,
+              cause: { _tag: "TimeoutError" },
+            }),
+          )
+        : Effect.sync(() => void records.delete(dnsRecordId)),
   });
   const setStatus = (tunnelId: string, status: "healthy" | "down", connsInactiveAt?: string) => {
     const tunnel = tunnels.get(tunnelId);
     if (tunnel !== undefined)
       tunnels.set(tunnelId, { ...tunnel, status, connsInactiveAt: connsInactiveAt ?? null });
   };
-  return { tunnelClient, dnsClient, tunnels, records, deletedTunnels, missedLookups, setStatus };
+  return {
+    tunnelClient,
+    dnsClient,
+    tunnels,
+    records,
+    deletedTunnels,
+    missedLookups,
+    setStatus,
+    quotaRefusals: () => quotaRefusals,
+  };
 }
 
 describe("ManagedEndpointProvider capacity eviction", () => {
@@ -1457,6 +1490,53 @@ describe("ManagedEndpointProvider capacity eviction", () => {
 
       expect(cloudflare.deletedTunnels).toEqual([seeded.get("env_idle")]);
       expect(cloudflare.tunnels.size).toBe(2);
+    }).pipe(Effect.provide(layerFor(cloudflare, allocations)));
+  });
+
+  it.effect("moves on when a victim's DNS record could not be deleted", () => {
+    const cloudflare = makeCloudflare({
+      dnsQuota: 3,
+      failRecordDeletes: new Set([`record-${expectedManagedHostname("env_ABC")}`]),
+    });
+    const allocations = makeAllocations();
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.makeUnsafe(NOW).epochMilliseconds);
+      const provider = yield* ManagedEndpointProvider.ManagedEndpointProvider;
+      const seeded = yield* seed(cloudflare, allocations, [
+        { environmentId: "env_ABC", downSince: "2026-05-01T00:00:00.000Z" },
+        { environmentId: "env_next", downSince: "2026-05-02T00:00:00.000Z" },
+        { environmentId: "env_up" },
+      ]);
+
+      yield* provider.provision(link("env_new"));
+
+      expect(cloudflare.deletedTunnels).toEqual([seeded.get("env_ABC"), seeded.get("env_next")]);
+      expect(cloudflare.records.size).toBe(3);
+      // The first victim's tunnel alone freed nothing, so the same eviction took the next one.
+      expect(cloudflare.quotaRefusals()).toBe(1);
+    }).pipe(Effect.provide(layerFor(cloudflare, allocations)));
+  });
+
+  it.effect("stops evicting during a Cloudflare pause and keeps the pause as the cause", () => {
+    const cloudflare = makeCloudflare({ dnsQuota: 2, rateLimitDeletes: true });
+    const allocations = makeAllocations();
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.makeUnsafe(NOW).epochMilliseconds);
+      const provider = yield* ManagedEndpointProvider.ManagedEndpointProvider;
+      yield* seed(cloudflare, allocations, [
+        { environmentId: "env_a", downSince: "2026-05-01T00:00:00.000Z" },
+        { environmentId: "env_b", downSince: "2026-05-02T00:00:00.000Z" },
+      ]);
+      const claimsBefore = (yield* allocations.get({ userId: "user_ABC", environmentId: "env_b" }))
+        ?.generation;
+
+      const failure = yield* Effect.flip(provider.provision(link("env_new")));
+
+      expect(ManagedEndpointProvider.cloudflareRetryAfterMillis(failure)).toBe(30_000);
+      // The second candidate was never claimed.
+      expect(
+        (yield* allocations.get({ userId: "user_ABC", environmentId: "env_b" }))?.generation,
+      ).toBe(claimsBefore);
     }).pipe(Effect.provide(layerFor(cloudflare, allocations)));
   });
 });
