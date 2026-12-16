@@ -365,15 +365,16 @@ const make = Effect.gen(function* () {
         });
       }
       const tunnelId = provisioned?.runtime.tunnelId;
-      // An unlink racing this relink may have claimed the tunnel after provisioning returned it.
+      // An unlink or eviction racing this link may have claimed the tunnel since provisioning.
       const confirmTunnel =
-        tunnelId === undefined
+        provisioned === null || tunnelId === undefined
           ? Effect.void
           : allocations
               .confirmLinked({
                 userId: input.userId,
                 environmentId: verified.environmentId,
                 tunnelId,
+                generation: provisioned.generation,
               })
               .pipe(
                 Effect.mapError(

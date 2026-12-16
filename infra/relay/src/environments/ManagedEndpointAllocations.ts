@@ -127,6 +127,7 @@ interface ClaimManagedEndpointDeprovisionInput extends ManagedEndpointAllocation
 
 interface ConfirmLinkedManagedEndpointInput extends ManagedEndpointAllocationKey {
   readonly tunnelId: string;
+  readonly generation: number;
 }
 
 interface RemoveClaimedManagedEndpointAllocationInput extends ManagedEndpointAllocationKey {
@@ -153,7 +154,7 @@ export class ManagedEndpointAllocations extends Context.Service<
     ) => Effect.Effect<number | null, ManagedEndpointAllocationPersistenceError>;
     readonly markReady: (
       input: MarkManagedEndpointReadyInput,
-    ) => Effect.Effect<boolean, ManagedEndpointAllocationPersistenceError>;
+    ) => Effect.Effect<number | null, ManagedEndpointAllocationPersistenceError>;
     readonly enableRecovery: (
       input: EnableManagedEndpointRecoveryInput,
     ) => Effect.Effect<boolean, ManagedEndpointAllocationPersistenceError>;
@@ -179,8 +180,9 @@ export class ManagedEndpointAllocations extends Context.Service<
       input: RemoveClaimedManagedEndpointAllocationInput,
     ) => Effect.Effect<boolean, ManagedEndpointAllocationPersistenceError>;
     /**
-     * Run inside the link transaction: false means a teardown removed the tunnel. Moving the
-     * generation makes a teardown that claimed it earlier stand down.
+     * Run inside the link transaction with the generation provisioning returned: false means a
+     * teardown or release claimed the allocation since. Moving the generation makes a later
+     * teardown claim stand down.
      */
     readonly confirmLinked: (
       input: ConfirmLinkedManagedEndpointInput,
@@ -387,9 +389,9 @@ const make = Effect.gen(function* () {
             eq(relayManagedEndpointAllocations.generation, input.generation),
           ),
         )
-        .returning({ environmentId: relayManagedEndpointAllocations.environmentId })
+        .returning({ generation: relayManagedEndpointAllocations.generation })
         .pipe(
-          Effect.map((rows) => rows.length > 0),
+          Effect.map((rows) => rows[0]?.generation ?? null),
           Effect.mapError(
             (cause) =>
               new ManagedEndpointAllocationPersistenceError({
@@ -657,7 +659,11 @@ const make = Effect.gen(function* () {
         .update(relayManagedEndpointAllocations)
         .set({ generation: sql`${relayManagedEndpointAllocations.generation} + 1` })
         .where(
-          and(whereAllocation(input), eq(relayManagedEndpointAllocations.tunnelId, input.tunnelId)),
+          and(
+            whereAllocation(input),
+            eq(relayManagedEndpointAllocations.tunnelId, input.tunnelId),
+            eq(relayManagedEndpointAllocations.generation, input.generation),
+          ),
         )
         .returning({ generation: relayManagedEndpointAllocations.generation })
         .pipe(
