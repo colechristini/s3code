@@ -462,7 +462,6 @@ describe("ManagedEndpointProvider", () => {
         },
       });
       expect(dnsCalls).toEqual([
-        { operation: "listRecords", input: hostname },
         {
           operation: "createRecord",
           input: {
@@ -475,12 +474,11 @@ describe("ManagedEndpointProvider", () => {
         },
       ]);
       expect(tunnelCalls.map((call) => call.operation)).toEqual([
-        "list",
         "create",
         "putConfiguration",
         "getToken",
       ]);
-      expect(tunnelCalls[2]?.input).toMatchObject({
+      expect(tunnelCalls[1]?.input).toMatchObject({
         tunnelConfig: {
           ingress: [
             {
@@ -493,7 +491,7 @@ describe("ManagedEndpointProvider", () => {
       });
       expect(tunnelCalls[0]?.input).toEqual({
         name: expectedManagedTunnelName("env_ABC"),
-        isDeleted: false,
+        configSrc: "cloudflare",
       });
       expect(allocationCalls.map((call) => call.operation)).toEqual([
         "reserve",
@@ -597,7 +595,6 @@ describe("ManagedEndpointProvider", () => {
       yield* provider.provision(request);
 
       expect(tunnelCalls.map((call) => call.operation)).toEqual([
-        "list",
         "create",
         "putConfiguration",
         "getToken",
@@ -605,11 +602,7 @@ describe("ManagedEndpointProvider", () => {
         "putConfiguration",
         "getToken",
       ]);
-      expect(dnsCalls.map((call) => call.operation)).toEqual([
-        "listRecords",
-        "createRecord",
-        "updateRecord",
-      ]);
+      expect(dnsCalls.map((call) => call.operation)).toEqual(["createRecord", "updateRecord"]);
       expect(allocationCalls.map((call) => call.operation)).toEqual([
         "reserve",
         "recordTunnel",
@@ -717,13 +710,8 @@ describe("ManagedEndpointProvider", () => {
         });
         yield* provider.deprovision(key);
 
-        expect(dnsCalls.map((call) => call.operation)).toEqual([
-          "listRecords",
-          "createRecord",
-          "deleteRecord",
-        ]);
+        expect(dnsCalls.map((call) => call.operation)).toEqual(["createRecord", "deleteRecord"]);
         expect(tunnelCalls.map((call) => call.operation)).toEqual([
-          "list",
           "create",
           "putConfiguration",
           "getToken",
@@ -802,7 +790,6 @@ describe("ManagedEndpointProvider", () => {
       expect(released).toBe(true);
       expect(second.endpoint).toEqual(first.endpoint);
       expect(tunnelCalls.map((call) => call.operation)).toEqual([
-        "list",
         "create",
         "putConfiguration",
         "getToken",
@@ -813,11 +800,9 @@ describe("ManagedEndpointProvider", () => {
         "getToken",
       ]);
       expect(dnsCalls.map((call) => call.operation)).toEqual([
-        "listRecords",
         "createRecord",
         "deleteRecord",
         "updateRecord",
-        "listRecords",
         "createRecord",
       ]);
       const claims = allocationCalls.filter((call) => call.operation === "claimRelease");
@@ -863,7 +848,6 @@ describe("ManagedEndpointProvider", () => {
 
       expect(released).toBe(false);
       expect(tunnelCalls.map((call) => call.operation)).toEqual([
-        "list",
         "create",
         "putConfiguration",
         "getToken",
@@ -1176,13 +1160,84 @@ describe("ManagedEndpointProvider", () => {
       });
 
       expect(
-        tunnelCalls.filter((call) => call.operation === "list").map((call) => call.input),
+        tunnelCalls.filter((call) => call.operation === "create").map((call) => call.input),
       ).toEqual([
-        { name: expectedManagedTunnelName("env_shared", "user_ABC"), isDeleted: false },
-        { name: expectedManagedTunnelName("env_shared", "user_DEF"), isDeleted: false },
+        { name: expectedManagedTunnelName("env_shared", "user_ABC"), configSrc: "cloudflare" },
+        { name: expectedManagedTunnelName("env_shared", "user_DEF"), configSrc: "cloudflare" },
       ]);
     }).pipe(Effect.provide(layerProvider(makeTunnelClient(tunnelCalls))));
   });
+
+  it.effect(
+    "falls back to listing when direct create hits DuplicateTunnelName or existing DNS record",
+    () => {
+      const tunnelCalls: TunnelCall[] = [];
+      const dnsCalls: DnsCall[] = [];
+      const existingTunnel = {
+        id: "orphan-tunnel-id",
+        name: expectedManagedTunnelName("env_ABC"),
+      };
+      const baseTunnels = makeTunnelClient(tunnelCalls);
+      const tunnelClient = ManagedEndpointProvider.ManagedEndpointTunnelClient.of({
+        ...baseTunnels,
+        create: (request) => {
+          tunnelCalls.push({ operation: "create", input: request });
+          return Effect.fail(
+            new ManagedEndpointProvider.ManagedEndpointTunnelClientError({
+              operation: "create",
+              tunnelName: request.name,
+              cause: { _tag: "DuplicateTunnelName", code: 1013, message: "Tunnel already exists" },
+            }),
+          );
+        },
+        list: (request) =>
+          Effect.sync(() => {
+            tunnelCalls.push({ operation: "list", input: request });
+            return { result: [existingTunnel] };
+          }),
+      });
+      const baseDns = makeDnsClient(dnsCalls, [{ id: "existing-dns-id" }]);
+      const dnsClient = ManagedEndpointProvider.ManagedEndpointDnsClient.of({
+        ...baseDns,
+        createRecord: (request) => {
+          dnsCalls.push({ operation: "createRecord", input: request });
+          return Effect.fail(
+            new ManagedEndpointProvider.ManagedEndpointDnsClientError({
+              operation: "create-record",
+              hostname: request.name,
+              cause: {
+                _tag: "DnsRecordAlreadyExists",
+                code: 81053,
+                message: "Record already exists",
+              },
+            }),
+          );
+        },
+      });
+
+      return Effect.gen(function* () {
+        const provider = yield* ManagedEndpointProvider.ManagedEndpointProvider;
+        const result = yield* provider.provision({
+          userId: "user_ABC",
+          environmentId: "env_ABC",
+          origin: { localHttpHost: "127.0.0.1", localHttpPort: 3773 },
+        });
+
+        expect(result.runtime.tunnelId).toBe("orphan-tunnel-id");
+        expect(tunnelCalls.map((call) => call.operation)).toEqual([
+          "create",
+          "list",
+          "putConfiguration",
+          "getToken",
+        ]);
+        expect(dnsCalls.map((call) => call.operation)).toEqual([
+          "createRecord",
+          "listRecords",
+          "updateRecord",
+        ]);
+      }).pipe(Effect.provide(layerProvider(tunnelClient, dnsClient)));
+    },
+  );
 });
 
 const NOW = "2026-06-02T12:00:00.000Z";
