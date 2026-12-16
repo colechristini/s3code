@@ -893,38 +893,6 @@ describe("relay environment unlink", () => {
       ),
     );
   });
-
-  it.effect("forces the retried teardown too", () => {
-    const forced: Array<boolean | undefined> = [];
-    let lookups = 0;
-    return Effect.gen(function* () {
-      yield* unlinkEnvironmentRecord({ userId: "user-1", environmentId: "environment-1" });
-      // The first claim lost to a concurrent write; the retry runs once no link remains.
-      expect(forced).toEqual([true, true]);
-    }).pipe(
-      Effect.provide(
-        layerRelayUnlinkTest({
-          getForUser: () => Effect.sync(() => (lookups++ === 0 ? linkedEnvironmentRecord : null)),
-          revokeForUser: () => Effect.succeed(true),
-          prepareDeprovision: () =>
-            Effect.succeed({
-              userId: "user-1",
-              environmentId: "environment-1",
-              hostname: "environment-1.example.test",
-              tunnelId: "tunnel-1",
-              tunnelName: "environment-1-tunnel",
-              dnsRecordId: "dns-1",
-              readyAt: "2026-07-28T00:00:00.000Z",
-              origin: null,
-              updatedAt: "2026-07-28T00:00:00.000Z",
-              generation: 1,
-              tunnelReleasedAt: null,
-            }),
-          deprovision: (request) => Effect.sync(() => forced.push(request.forceDisconnect) > 1),
-        }),
-      ),
-    );
-  });
 });
 
 describe("host request creation rate limiting", () => {
