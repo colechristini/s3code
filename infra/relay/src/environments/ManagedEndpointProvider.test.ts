@@ -1198,6 +1198,8 @@ function makeCloudflare(input: {
   readonly rateLimitDeletes?: boolean;
   /** Record deletes that time out, by record id. */
   readonly failRecordDeletes?: ReadonlySet<string>;
+  /** Record deletes fail as if the account were paused after a 429. */
+  readonly rateLimitRecordDeletes?: boolean;
 }) {
   const scansStarted = Deferred.makeUnsafe<void>();
   let scans = 0;
@@ -1322,23 +1324,31 @@ function makeCloudflare(input: {
             }),
           ),
     deleteRecord: (dnsRecordId) =>
-      input.failRecordDeletes?.has(dnsRecordId) === true
+      input.rateLimitRecordDeletes === true
         ? Effect.fail(
             new ManagedEndpointProvider.ManagedEndpointDnsClientError({
               operation: "delete-record",
               dnsRecordId,
-              cause: { _tag: "TimeoutError" },
+              cause: new ManagedEndpointProvider.CloudflareApiPaused({ retryAfterMillis: 30_000 }),
             }),
           )
-        : records.delete(dnsRecordId)
-          ? Effect.void
-          : Effect.fail(
+        : input.failRecordDeletes?.has(dnsRecordId) === true
+          ? Effect.fail(
               new ManagedEndpointProvider.ManagedEndpointDnsClientError({
                 operation: "delete-record",
                 dnsRecordId,
-                cause: { _tag: "NotFound" },
+                cause: { _tag: "TimeoutError" },
               }),
-            ),
+            )
+          : records.delete(dnsRecordId)
+            ? Effect.void
+            : Effect.fail(
+                new ManagedEndpointProvider.ManagedEndpointDnsClientError({
+                  operation: "delete-record",
+                  dnsRecordId,
+                  cause: { _tag: "NotFound" },
+                }),
+              ),
   });
   const setStatus = (tunnelId: string, status: "healthy" | "down", connsInactiveAt?: string) => {
     const tunnel = tunnels.get(tunnelId);
@@ -1501,7 +1511,7 @@ describe("ManagedEndpointProvider capacity eviction", () => {
     }).pipe(Effect.provide(layerFor(cloudflare, allocations)));
   });
 
-  it.effect("stops evicting when a victim's DNS record cannot be deleted", () => {
+  it.effect("takes one victim per scan when a DNS delete fails", () => {
     const cloudflare = makeCloudflare({
       dnsQuota: 3,
       failRecordDeletes: new Set([`record-${expectedManagedHostname("env_ABC")}`]),
@@ -1516,11 +1526,29 @@ describe("ManagedEndpointProvider capacity eviction", () => {
         { environmentId: "env_up" },
       ]);
 
+      yield* provider.provision(link("env_new"));
+
+      // The timed-out delete may have worked, so the link retried before taking another victim.
+      expect(cloudflare.quotaRefusals()).toBe(2);
+      expect(cloudflare.deletedTunnels).toEqual([seeded.get("env_ABC"), seeded.get("env_next")]);
+    }).pipe(Effect.provide(layerFor(cloudflare, allocations)));
+  });
+
+  it.effect("keeps a paused DNS delete as the cause", () => {
+    const cloudflare = makeCloudflare({ dnsQuota: 2, rateLimitRecordDeletes: true });
+    const allocations = makeAllocations();
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.makeUnsafe(NOW).epochMilliseconds);
+      const provider = yield* ManagedEndpointProvider.ManagedEndpointProvider;
+      const seeded = yield* seed(cloudflare, allocations, [
+        { environmentId: "env_a", downSince: "2026-05-01T00:00:00.000Z" },
+        { environmentId: "env_b", downSince: "2026-05-02T00:00:00.000Z" },
+      ]);
+
       const failure = yield* Effect.flip(provider.provision(link("env_new")));
 
-      // A failing DNS API must not cost every idle host its tunnel.
-      expect(failure).toMatchObject({ reason: "cloudflare-capacity-full" });
-      expect(cloudflare.deletedTunnels).toEqual([seeded.get("env_ABC")]);
+      expect(ManagedEndpointProvider.cloudflareRetryAfterMillis(failure)).toBe(30_000);
+      expect(cloudflare.deletedTunnels).toEqual([seeded.get("env_a")]);
     }).pipe(Effect.provide(layerFor(cloudflare, allocations)));
   });
 

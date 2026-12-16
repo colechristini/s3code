@@ -595,12 +595,12 @@ export function isDnsRecordQuotaExceeded(cause: unknown): boolean {
 }
 
 // Cloudflare documents the account tunnel limit but not the error it returns, so match its words.
+// Only a failed create reaches this, which keeps unrelated tunnel errors out.
 export function isTunnelLimitReached(cause: unknown): boolean {
   if (isCloudflareRateLimited(cause)) return false;
-  return cloudflareErrorDetails(cause).some(({ message }) =>
-    /maximum number of (?:cloudflare )?tunnels|tunnels? (?:limit|quota)|(?:limit|quota) (?:of|for|on) tunnels|too many tunnels/iu.test(
-      message,
-    ),
+  return cloudflareErrorDetails(cause).some(
+    ({ message }) =>
+      /tunnel/iu.test(message) && /limit|quota|maximum|exceed|too many/iu.test(message),
   );
 }
 
@@ -663,7 +663,8 @@ const make = Effect.gen(function* () {
     }
     yield* Effect.forEach(
       records,
-      (record) => (record.id === keptRecord.id ? Effect.void : dns.deleteRecord(record.id)),
+      (record) =>
+        record.id === keptRecord.id ? Effect.void : ignoreNotFound(dns.deleteRecord(record.id)),
       { discard: true },
     );
     yield* dns.updateRecord(keptRecord.id, dnsRecord);
@@ -1126,10 +1127,14 @@ const make = Effect.gen(function* () {
     return Option.getOrElse(removed, () => false);
   });
 
+  interface ReleaseOutcome {
+    dnsRecord: "none" | "freed" | "missing" | "failed";
+    dnsError?: ManagedEndpointDnsClientError;
+  }
   // `outcome` tells an eviction whether the zone actually got a DNS record back.
   const releaseTunnel = Effect.fn("relay.managed_endpoint_provider.release")(function* (
     input: Parameters<ManagedEndpointProvider["Service"]["release"]>[0],
-    outcome?: { dnsRecord: "none" | "freed" | "missing" | "failed" },
+    outcome?: ReleaseOutcome,
   ) {
     yield* Effect.annotateCurrentSpan({
       "relay.user_id": input.userId,
@@ -1288,16 +1293,20 @@ const make = Effect.gen(function* () {
           if (dnsRecordId !== null) {
             const dnsRecord = yield* dns.deleteRecord(dnsRecordId).pipe(
               Effect.as("freed" as const),
-              Effect.catch((error) =>
-                isManagedEndpointNotFound(error.cause)
-                  ? Effect.succeed("missing" as const)
-                  : Effect.logWarning("Failed to delete a released managed endpoint's DNS record", {
-                      userId: input.userId,
-                      environmentId: input.environmentId,
-                      dnsRecordId,
-                      error: error.message,
-                    }).pipe(Effect.as("failed" as const)),
-              ),
+              Effect.catch((error) => {
+                if (isManagedEndpointNotFound(error.cause))
+                  return Effect.succeed("missing" as const);
+                if (outcome !== undefined) outcome.dnsError = error;
+                return Effect.logWarning(
+                  "Failed to delete a released managed endpoint's DNS record",
+                  {
+                    userId: input.userId,
+                    environmentId: input.environmentId,
+                    dnsRecordId,
+                    error: error.message,
+                  },
+                ).pipe(Effect.as("failed" as const));
+              }),
             );
             if (outcome !== undefined) outcome.dnsRecord = dnsRecord;
           }
@@ -1737,9 +1746,7 @@ const make = Effect.gen(function* () {
           continue;
         }
         considered += 1;
-        const outcome: { dnsRecord: "none" | "freed" | "missing" | "failed" } = {
-          dnsRecord: "none",
-        };
+        const outcome: ReleaseOutcome = { dnsRecord: "none" };
         const released = yield* releaseTunnel(
           {
             userId: owner.userId,
@@ -1762,14 +1769,16 @@ const make = Effect.gen(function* () {
               }).pipe(Effect.as(false)),
           ),
         );
-        if (released && input.needsDnsRecord && outcome.dnsRecord !== "freed") {
-          // A failing DNS API would cost every idle host its tunnel without freeing a record.
-          if (
-            outcome.dnsRecord === "failed" ||
-            ++releasedWithoutRecord >= MAX_RELEASES_WITHOUT_RECORD
-          ) {
-            break;
+        if (released && input.needsDnsRecord && outcome.dnsRecord === "failed") {
+          if (outcome.dnsError !== undefined && isCloudflareRateLimited(outcome.dnsError)) {
+            return yield* outcome.dnsError;
           }
+          // A timed-out delete may still have freed the record, so let the link retry, but take no
+          // more victims here: a failing DNS API would otherwise cost every idle host its tunnel.
+          return true;
+        }
+        if (released && input.needsDnsRecord && outcome.dnsRecord !== "freed") {
+          if (++releasedWithoutRecord >= MAX_RELEASES_WITHOUT_RECORD) break;
           continue;
         }
         if (released) {
