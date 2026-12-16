@@ -403,8 +403,9 @@ const make = Effect.gen(function* () {
               );
       const environmentCredential = yield* transactions
         .withTransaction(
-          confirmTunnel.pipe(
-            Effect.andThen(links.upsert({ ...input, proof: verified, endpoint })),
+          // After the upsert: recovery registration also locks the link row before the allocation.
+          links.upsert({ ...input, proof: verified, endpoint }).pipe(
+            Effect.andThen(confirmTunnel),
             Effect.andThen(
               credentials.create({
                 environmentId: verified.environmentId,

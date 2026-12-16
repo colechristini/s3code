@@ -579,7 +579,7 @@ export const unlinkEnvironmentRecord = Effect.fn("relay.api.client.unlinkEnviron
     }
     // Deprovision after revocation commits; retry even if already revoked to finish failed Cloudflare cleanup.
     // Forced: the revoked host keeps its connector up, and Cloudflare refuses to delete a connected
-    // tunnel. A relink that commits before this claim makes it stale; one after it fails.
+    // tunnel. A relink committed before this claim makes it stale; a later commit fails instead.
     const deprovisioned = yield* managedEndpointProvider.deprovision({
       userId: input.userId,
       environmentId: input.environmentId,
