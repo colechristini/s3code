@@ -1330,7 +1330,15 @@ function makeCloudflare(input: {
               cause: { _tag: "TimeoutError" },
             }),
           )
-        : Effect.sync(() => void records.delete(dnsRecordId)),
+        : records.delete(dnsRecordId)
+          ? Effect.void
+          : Effect.fail(
+              new ManagedEndpointProvider.ManagedEndpointDnsClientError({
+                operation: "delete-record",
+                dnsRecordId,
+                cause: { _tag: "NotFound" },
+              }),
+            ),
   });
   const setStatus = (tunnelId: string, status: "healthy" | "down", connsInactiveAt?: string) => {
     const tunnel = tunnels.get(tunnelId);
@@ -1493,7 +1501,7 @@ describe("ManagedEndpointProvider capacity eviction", () => {
     }).pipe(Effect.provide(layerFor(cloudflare, allocations)));
   });
 
-  it.effect("moves on when a victim's DNS record could not be deleted", () => {
+  it.effect("stops evicting when a victim's DNS record cannot be deleted", () => {
     const cloudflare = makeCloudflare({
       dnsQuota: 3,
       failRecordDeletes: new Set([`record-${expectedManagedHostname("env_ABC")}`]),
@@ -1508,11 +1516,33 @@ describe("ManagedEndpointProvider capacity eviction", () => {
         { environmentId: "env_up" },
       ]);
 
+      const failure = yield* Effect.flip(provider.provision(link("env_new")));
+
+      // A failing DNS API must not cost every idle host its tunnel.
+      expect(failure).toMatchObject({ reason: "cloudflare-capacity-full" });
+      expect(cloudflare.deletedTunnels).toEqual([seeded.get("env_ABC")]);
+    }).pipe(Effect.provide(layerFor(cloudflare, allocations)));
+  });
+
+  it.effect("takes the next victim when the first one's record was already gone", () => {
+    const cloudflare = makeCloudflare({ dnsQuota: 3 });
+    const allocations = makeAllocations();
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.makeUnsafe(NOW).epochMilliseconds);
+      const provider = yield* ManagedEndpointProvider.ManagedEndpointProvider;
+      const seeded = yield* seed(cloudflare, allocations, [
+        { environmentId: "env_ABC", downSince: "2026-05-01T00:00:00.000Z" },
+        { environmentId: "env_next", downSince: "2026-05-02T00:00:00.000Z" },
+        { environmentId: "env_up" },
+      ]);
+      // Something else took the record and a different endpoint filled the slot.
+      cloudflare.records.delete(`record-${expectedManagedHostname("env_ABC")}`);
+      cloudflare.records.set("record-other", "other.t3code.test");
+
       yield* provider.provision(link("env_new"));
 
       expect(cloudflare.deletedTunnels).toEqual([seeded.get("env_ABC"), seeded.get("env_next")]);
-      expect(cloudflare.records.size).toBe(3);
-      // The first victim's tunnel alone freed nothing, so the same eviction took the next one.
+      // Freeing the first victim's tunnel alone did not count, so one scan took the next one too.
       expect(cloudflare.quotaRefusals()).toBe(1);
     }).pipe(Effect.provide(layerFor(cloudflare, allocations)));
   });
@@ -1537,6 +1567,31 @@ describe("ManagedEndpointProvider capacity eviction", () => {
       expect(
         (yield* allocations.get({ userId: "user_ABC", environmentId: "env_b" }))?.generation,
       ).toBe(claimsBefore);
+    }).pipe(Effect.provide(layerFor(cloudflare, allocations)));
+  });
+
+  it.effect("a sweep frees the DNS record of a tunnel that is already gone", () => {
+    const cloudflare = makeCloudflare({ dnsQuota: 3 });
+    const allocations = makeAllocations();
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.makeUnsafe(NOW).epochMilliseconds);
+      const provider = yield* ManagedEndpointProvider.ManagedEndpointProvider;
+      const seeded = yield* seed(cloudflare, allocations, [
+        { environmentId: "env_ABC", downSince: "2026-05-01T00:00:00.000Z" },
+      ]);
+      const tunnelId = seeded.get("env_ABC")!;
+      cloudflare.tunnels.delete(tunnelId);
+
+      const released = yield* provider.release({
+        userId: "user_ABC",
+        environmentId: "env_ABC",
+        expectedTunnelId: tunnelId,
+        expectedInactiveBefore: NOW,
+        expectedStatus: "down",
+      });
+
+      expect(released).toBe(true);
+      expect(cloudflare.records.size).toBe(0);
     }).pipe(Effect.provide(layerFor(cloudflare, allocations)));
   });
 });

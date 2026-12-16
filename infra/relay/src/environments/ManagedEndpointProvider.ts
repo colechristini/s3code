@@ -596,18 +596,25 @@ export function isDnsRecordQuotaExceeded(cause: unknown): boolean {
 
 // Cloudflare documents the account tunnel limit but not the error it returns, so match its words.
 export function isTunnelLimitReached(cause: unknown): boolean {
-  return cloudflareErrorDetails(cause).some(
-    ({ message }) =>
-      /tunnel/iu.test(message) && /limit|quota|maximum|exceed|too many/iu.test(message),
+  if (isCloudflareRateLimited(cause)) return false;
+  return cloudflareErrorDetails(cause).some(({ message }) =>
+    /maximum number of (?:cloudflare )?tunnels|tunnels? (?:limit|quota)|(?:limit|quota) (?:of|for|on) tunnels|too many tunnels/iu.test(
+      message,
+    ),
   );
 }
+
+const isTunnelClientError = Schema.is(ManagedEndpointTunnelClientError);
 
 /** The provisioning step Cloudflare refused because the zone or account is full. */
 function isCloudflareCapacityFailure(failure: ManagedEndpointProviderError): boolean {
   if (failure._tag !== "ManagedEndpointProvisioningFailed") return false;
   return (
     (failure.stage === "ensure-dns-record" && isDnsRecordQuotaExceeded(failure.cause)) ||
-    (failure.stage === "ensure-tunnel" && isTunnelLimitReached(failure.cause))
+    (failure.stage === "ensure-tunnel" &&
+      isTunnelClientError(failure.cause) &&
+      failure.cause.operation === "create" &&
+      isTunnelLimitReached(failure.cause))
   );
 }
 
@@ -619,6 +626,8 @@ const EVICTION_LIST_PAGE_LIMIT = 10;
 const EVICTION_LIST_TIMEOUT = "30 seconds";
 // Each lost eviction race or slot taken by a concurrent link costs one retry.
 const MAX_CAPACITY_EVICTIONS = 3;
+// Victims whose record was already gone free nothing in the zone; bound how many one scan takes.
+const MAX_RELEASES_WITHOUT_RECORD = 2;
 
 type ManagedEndpointClientError = ManagedEndpointTunnelClientError | ManagedEndpointDnsClientError;
 
@@ -1120,7 +1129,7 @@ const make = Effect.gen(function* () {
   // `outcome` tells an eviction whether the zone actually got a DNS record back.
   const releaseTunnel = Effect.fn("relay.managed_endpoint_provider.release")(function* (
     input: Parameters<ManagedEndpointProvider["Service"]["release"]>[0],
-    outcome?: { dnsRecordFreed: boolean },
+    outcome?: { dnsRecord: "none" | "freed" | "missing" | "failed" },
   ) {
     yield* Effect.annotateCurrentSpan({
       "relay.user_id": input.userId,
@@ -1209,28 +1218,28 @@ const make = Effect.gen(function* () {
                 ),
         }),
       );
-      if (Option.isNone(currentTunnel)) {
-        return true;
-      }
-      const inactiveAt =
-        expectedStatus === "down"
-          ? currentTunnel.value.connsInactiveAt
-          : currentTunnel.value.createdAt;
-      if (
-        currentTunnel.value.id !== tunnelId ||
-        currentTunnel.value.status !== expectedStatus ||
-        typeof inactiveAt !== "string"
-      ) {
-        return false;
-      }
-      const inactiveTime = DateTime.make(inactiveAt);
-      const cutoff = DateTime.make(inactiveBefore);
-      if (
-        Option.isNone(inactiveTime) ||
-        Option.isNone(cutoff) ||
-        inactiveTime.value.epochMilliseconds > cutoff.value.epochMilliseconds
-      ) {
-        return false;
+      // A tunnel that is already gone still owes its DNS record, so it goes through the claim below.
+      if (Option.isSome(currentTunnel)) {
+        const inactiveAt =
+          expectedStatus === "down"
+            ? currentTunnel.value.connsInactiveAt
+            : currentTunnel.value.createdAt;
+        if (
+          currentTunnel.value.id !== tunnelId ||
+          currentTunnel.value.status !== expectedStatus ||
+          typeof inactiveAt !== "string"
+        ) {
+          return false;
+        }
+        const inactiveTime = DateTime.make(inactiveAt);
+        const cutoff = DateTime.make(inactiveBefore);
+        if (
+          Option.isNone(inactiveTime) ||
+          Option.isNone(cutoff) ||
+          inactiveTime.value.epochMilliseconds > cutoff.value.epochMilliseconds
+        ) {
+          return false;
+        }
       }
     }
     const released = yield* allocations
@@ -1277,21 +1286,20 @@ const make = Effect.gen(function* () {
           // allocation keeps the stale id: provisioning recreates a missing record on recovery.
           const dnsRecordId = allocation.dnsRecordId;
           if (dnsRecordId !== null) {
-            yield* ignoreNotFound(dns.deleteRecord(dnsRecordId)).pipe(
-              Effect.tap(() =>
-                Effect.sync(() => {
-                  if (outcome !== undefined) outcome.dnsRecordFreed = true;
-                }),
-              ),
+            const dnsRecord = yield* dns.deleteRecord(dnsRecordId).pipe(
+              Effect.as("freed" as const),
               Effect.catch((error) =>
-                Effect.logWarning("Failed to delete a released managed endpoint's DNS record", {
-                  userId: input.userId,
-                  environmentId: input.environmentId,
-                  dnsRecordId,
-                  error: error.message,
-                }),
+                isManagedEndpointNotFound(error.cause)
+                  ? Effect.succeed("missing" as const)
+                  : Effect.logWarning("Failed to delete a released managed endpoint's DNS record", {
+                      userId: input.userId,
+                      environmentId: input.environmentId,
+                      dnsRecordId,
+                      error: error.message,
+                    }).pipe(Effect.as("failed" as const)),
               ),
             );
+            if (outcome !== undefined) outcome.dnsRecord = dnsRecord;
           }
           return true;
         }),
@@ -1715,6 +1723,7 @@ const make = Effect.gen(function* () {
         ]),
       );
       let considered = 0;
+      let releasedWithoutRecord = 0;
       for (const tunnel of down) {
         const owner = owners.get(tunnel.name);
         if (
@@ -1728,7 +1737,9 @@ const make = Effect.gen(function* () {
           continue;
         }
         considered += 1;
-        const outcome = { dnsRecordFreed: false };
+        const outcome: { dnsRecord: "none" | "freed" | "missing" | "failed" } = {
+          dnsRecord: "none",
+        };
         const released = yield* releaseTunnel(
           {
             userId: owner.userId,
@@ -1751,8 +1762,17 @@ const make = Effect.gen(function* () {
               }).pipe(Effect.as(false)),
           ),
         );
-        // A tunnel freed without its record leaves a DNS quota failure in place: try the next one.
-        if (released && (!input.needsDnsRecord || outcome.dnsRecordFreed)) {
+        if (released && input.needsDnsRecord && outcome.dnsRecord !== "freed") {
+          // A failing DNS API would cost every idle host its tunnel without freeing a record.
+          if (
+            outcome.dnsRecord === "failed" ||
+            ++releasedWithoutRecord >= MAX_RELEASES_WITHOUT_RECORD
+          ) {
+            break;
+          }
+          continue;
+        }
+        if (released) {
           yield* Effect.annotateCurrentSpan({
             "relay.managed_endpoint.evicted_tunnel_id": tunnel.id,
             "relay.managed_endpoint.evicted_down_minutes": Math.floor(
@@ -1813,6 +1833,9 @@ const make = Effect.gen(function* () {
                     stage: failure.stage,
                     userId: failure.userId,
                     environmentId: failure.environmentId,
+                    ...(failure.hostname === undefined ? {} : { hostname: failure.hostname }),
+                    ...(failure.tunnelName === undefined ? {} : { tunnelName: failure.tunnelName }),
+                    ...(failure.tunnelId === undefined ? {} : { tunnelId: failure.tunnelId }),
                     cause: error,
                   }),
                 )
