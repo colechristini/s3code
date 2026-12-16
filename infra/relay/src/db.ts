@@ -42,6 +42,12 @@ const relayDatabase = {
   replicas: Number(process.env.RELAY_DATABASE_REPLICAS ?? "2"),
 };
 
+const parsedHyperdriveConnectionLimit = Number(process.env.RELAY_HYPERDRIVE_CONNECTION_LIMIT);
+const hyperdriveConnectionLimit =
+  Number.isInteger(parsedHyperdriveConnectionLimit) && parsedHyperdriveConnectionLimit > 0
+    ? parsedHyperdriveConnectionLimit
+    : undefined;
+
 export const PlanetscaleDatabase = Effect.gen(function* () {
   const { stage } = yield* Alchemy.Stack;
   const schema = yield* Drizzle.Schema("RelaySchema", {
@@ -91,6 +97,7 @@ export const RelayHyperdrive = Effect.gen(function* () {
     caching: {
       disabled: true,
     },
-    originConnectionLimit: relayDatabaseMode(stage) === "shared-database" ? 80 : 40,
+    originConnectionLimit:
+      hyperdriveConnectionLimit ?? (relayDatabaseMode(stage) === "shared-database" ? 80 : 40),
   });
 });

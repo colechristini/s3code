@@ -600,6 +600,21 @@ export function isTunnelLimitReached(cause: unknown): boolean {
   );
 }
 
+function isDuplicateTunnelName(cause: unknown): boolean {
+  if (isTunnelLimitReached(cause)) return false;
+  for (
+    let current = cause, depth = 0;
+    current && typeof current === "object" && depth < 8;
+    depth++
+  ) {
+    if ("_tag" in current && current._tag === "DuplicateTunnelName") return true;
+    current = "cause" in current ? current.cause : null;
+  }
+  return cloudflareErrorDetails(cause).some(({ message }) =>
+    /already.*tunnel.*name|duplicate.*tunnel|tunnel.*already exists/iu.test(message),
+  );
+}
+
 /** The provisioning step Cloudflare refused because the zone or account is full. */
 function isCloudflareCapacityFailure(failure: ManagedEndpointProviderError): boolean {
   if (failure._tag !== "ManagedEndpointProvisioningFailed") return false;
@@ -677,15 +692,6 @@ const make = Effect.gen(function* () {
       if (checkpointedRecordUpdated) {
         return preferredDnsRecordId;
       }
-    }
-    const existingDnsRecords = yield* dns.listRecords(hostname);
-    const existingDnsRecordId = yield* updateExistingDnsRecords(
-      existingDnsRecords,
-      preferredDnsRecordId,
-      dnsRecord,
-    );
-    if (existingDnsRecordId !== null) {
-      return existingDnsRecordId;
     }
     return yield* dns.createRecord(dnsRecord).pipe(
       Effect.map((record) => record.id),
@@ -1388,15 +1394,40 @@ const make = Effect.gen(function* () {
       }
     }
 
-    const tunnelResponse = yield* tunnels.list({ name: tunnelName, isDeleted: false }).pipe(
-      Effect.map((tunnels) => tunnels.result),
-      Effect.map(Arr.findFirst((tunnel) => tunnel.name === tunnelName)),
-      Effect.flatMap(
-        Option.match({
-          onSome: (tunnel) => Effect.succeed(tunnel),
-          onNone: () => tunnels.create({ name: tunnelName, configSrc: "cloudflare" }),
-        }),
-      ),
+    const createTunnel = () => tunnels.create({ name: tunnelName, configSrc: "cloudflare" });
+    const listTunnel = () =>
+      tunnels.list({ name: tunnelName, isDeleted: false }).pipe(
+        Effect.map((tunnels) => tunnels.result),
+        Effect.map(Arr.findFirst((tunnel) => tunnel.name === tunnelName)),
+      );
+    const hasActiveTunnelCheckpoint =
+      allocation.tunnelId !== null && allocation.tunnelReleasedAt === null;
+    const ensureTunnel = hasActiveTunnelCheckpoint
+      ? listTunnel().pipe(
+          Effect.flatMap(
+            Option.match({
+              onSome: (tunnel) => Effect.succeed(tunnel),
+              onNone: createTunnel,
+            }),
+          ),
+        )
+      : createTunnel().pipe(
+          Effect.catchTags({
+            ManagedEndpointTunnelClientError: (createError) =>
+              isDuplicateTunnelName(createError.cause)
+                ? listTunnel().pipe(
+                    Effect.flatMap(
+                      Option.match({
+                        onSome: (tunnel) => Effect.succeed(tunnel),
+                        onNone: createTunnel,
+                      }),
+                    ),
+                  )
+                : Effect.fail(createError),
+          }),
+        );
+
+    const tunnelResponse = yield* ensureTunnel.pipe(
       Effect.mapError(
         (cause) =>
           new ManagedEndpointProvisioningFailed({
