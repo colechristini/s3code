@@ -70,8 +70,9 @@ Deployment and Clerk configuration live in the [Connect setup runbook](../operat
   generation so delayed cleanup never deletes a tunnel reused by a concurrent restart or relink
   ([`ManagedEndpointProvider.ts`](../../infra/relay/src/environments/ManagedEndpointProvider.ts)).
 - Unlink commits authorization revocation, then tears down with the connector dropped, because a
-  revoked host keeps it up and Cloudflare refuses to delete a connected tunnel. A relink racing an
-  unlink can lose its tunnel that way; its host re-provisions the same hostname through recovery.
+  revoked host keeps it up and Cloudflare refuses to delete a connected tunnel. A link commit moves
+  the allocation's generation in its own transaction, so a racing relink and unlink cannot both
+  win: either the teardown claim goes stale and stands down, or the link commit fails.
 - Idle tunnel reclamation deletes only tunnels whose host has registered recovery (and never
   unallocated orphans) so hosts that cannot self-heal are left alone.
 - When Cloudflare refuses a provision because the zone's DNS records or the account's tunnels are

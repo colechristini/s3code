@@ -63,6 +63,7 @@ export class ManagedEndpointAllocationPersistenceError extends Schema.TaggedErro
       "lock-tunnel",
       "claim-release",
       "claim-deprovision",
+      "confirm-linked",
       "remove-claimed",
       "get-by-tunnel-name",
     ]),
@@ -124,6 +125,10 @@ interface ClaimManagedEndpointDeprovisionInput extends ManagedEndpointAllocation
   readonly generation: number;
 }
 
+interface ConfirmLinkedManagedEndpointInput extends ManagedEndpointAllocationKey {
+  readonly tunnelId: string;
+}
+
 interface RemoveClaimedManagedEndpointAllocationInput extends ManagedEndpointAllocationKey {
   readonly generation: number;
 }
@@ -172,6 +177,13 @@ export class ManagedEndpointAllocations extends Context.Service<
     ) => Effect.Effect<number | null, ManagedEndpointAllocationPersistenceError>;
     readonly removeClaimed: (
       input: RemoveClaimedManagedEndpointAllocationInput,
+    ) => Effect.Effect<boolean, ManagedEndpointAllocationPersistenceError>;
+    /**
+     * Run inside the link transaction: false means a teardown removed the tunnel. Moving the
+     * generation makes a teardown that claimed it earlier stand down.
+     */
+    readonly confirmLinked: (
+      input: ConfirmLinkedManagedEndpointInput,
     ) => Effect.Effect<boolean, ManagedEndpointAllocationPersistenceError>;
   }
 >()("t3code-relay/environments/ManagedEndpointAllocations") {}
@@ -633,6 +645,31 @@ const make = Effect.gen(function* () {
                 stage: "database-request",
                 userId: input.userId,
                 environmentId: input.environmentId,
+                cause,
+              }),
+          ),
+        );
+    }),
+    confirmLinked: Effect.fn("relay.managed_endpoint_allocations.confirm_linked")(function* (
+      input: ConfirmLinkedManagedEndpointInput,
+    ) {
+      return yield* db
+        .update(relayManagedEndpointAllocations)
+        .set({ generation: sql`${relayManagedEndpointAllocations.generation} + 1` })
+        .where(
+          and(whereAllocation(input), eq(relayManagedEndpointAllocations.tunnelId, input.tunnelId)),
+        )
+        .returning({ generation: relayManagedEndpointAllocations.generation })
+        .pipe(
+          Effect.map((rows) => rows.length > 0),
+          Effect.mapError(
+            (cause) =>
+              new ManagedEndpointAllocationPersistenceError({
+                operation: "confirm-linked",
+                stage: "database-request",
+                userId: input.userId,
+                environmentId: input.environmentId,
+                tunnelId: input.tunnelId,
                 cause,
               }),
           ),

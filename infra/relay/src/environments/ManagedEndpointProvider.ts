@@ -67,6 +67,7 @@ const ManagedEndpointProvisioningStage = Schema.Literals([
   "verify-endpoint",
   "verify-tunnel",
   "sync-origin",
+  "commit-link",
 ]);
 
 const ManagedEndpointProvisioningFailureReason = Schema.Literals([
